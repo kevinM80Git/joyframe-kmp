@@ -1,5 +1,16 @@
 # Verification
 
+## Unreleased — `GameViewOptions.msaaSamples`
+
+Checked on 21 October 2026, macOS / JDK 17, in Pin Party:
+
+- The library compiled for desktop and Android only; Wasm and iOS were not compiled this time.
+- Fire TV Stick (AFTSSS, PowerVR GE8300), a 1280x720 buffer for a 1080p TV, presented frames read
+  from SurfaceFlinger with a 30 fps cap. The log reported the sample count asked for each time
+  (`2x MSAA`, `4x MSAA`). At 4x the alley ran at 12.6 fps, and 20 with fewer lanes and matte
+  materials; at 2x that lighter alley held 30.0; with no MSAA both alleys held 30.0. Not every scene
+  pays this much for 4x: a 1600x900 race held 30 fps at 4x on the same stick.
+
 ## Unreleased — Android 4x MSAA
 
 Checked on 9 October 2026, macOS / JDK 17:
