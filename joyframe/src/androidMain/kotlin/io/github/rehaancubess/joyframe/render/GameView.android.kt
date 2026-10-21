@@ -42,7 +42,7 @@ actual fun SplitGameView(frames: List<GpuSceneFrame>, modifier: Modifier, active
     val context = LocalContext.current
     val density = LocalDensity.current.density
     val renderer = remember { SceneRenderer(frames) }
-    val view = remember { SceneSurface(context, renderer) }
+    val view = remember { SceneSurface(context, renderer, options.msaaSamples) }
     val firstFrame by rememberUpdatedState(onFirstFrame)
     DisposableEffect(renderer) {
         // The GL thread says when it has drawn; the UI thread hears it, unless the view has gone by then.
@@ -69,13 +69,13 @@ actual fun SplitGameView(frames: List<GpuSceneFrame>, modifier: Modifier, active
     AndroidView(factory = { view }, modifier = modifier)
 }
 
-private class SceneSurface(context: Context, private val renderer: SceneRenderer) : GLSurfaceView(context) {
+private class SceneSurface(context: Context, private val renderer: SceneRenderer, samples: Int) : GLSurfaceView(context) {
     var options = GameViewOptions.Default
         set(value) { if (field != value) { field = value; applySize() } }
 
     init {
         setEGLContextClientVersion(3)
-        setEGLConfigChooser(MultisampleConfigChooser(MSAA_SAMPLES))
+        setEGLConfigChooser(MultisampleConfigChooser(samples))
         setRenderer(renderer)
         renderMode = RENDERMODE_CONTINUOUSLY
     }
@@ -94,15 +94,13 @@ private class SceneSurface(context: Context, private val renderer: SceneRenderer
 }
 
 /**
- * 4x MSAA, as the other targets draw (iOS `sampleCount`, the macOS offscreen renderbuffers, the
- * browser's `antialias`). GLSurfaceView's default config has no sample buffers, so without this every
- * edge is a staircase, and a buffer scaled by [GameViewOptions] stretches it further. On a Fire TV
- * Stick (PowerVR GE8300) drawing 1600x900 for a 1080p TV, this config removed the jagged edges and
- * still held 30 fps (see docs/verification.md).
+ * RGB888 with a 16-bit depth buffer, as GLSurfaceView's default, plus [samples]x MSAA when the GPU
+ * offers it. 4x by default ([GameViewOptions.msaaSamples]), as the other targets draw (iOS
+ * `sampleCount`, the macOS offscreen renderbuffers, the browser's `antialias`). GLSurfaceView's
+ * default config has no sample buffers, so without this every edge is a staircase, and a buffer scaled
+ * by [GameViewOptions] stretches it further. On a Fire TV Stick (PowerVR GE8300) drawing 1600x900 for
+ * a 1080p TV, 4x removed the jagged edges and still held 30 fps (see docs/verification.md).
  */
-private const val MSAA_SAMPLES = 4
-
-/** RGB888 with a 16-bit depth buffer, as GLSurfaceView's default, plus [samples]x MSAA when the GPU offers it. */
 private class MultisampleConfigChooser(private val samples: Int) : GLSurfaceView.EGLConfigChooser {
     override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
         if (samples > 1) {
