@@ -10,6 +10,9 @@ import io.github.rehaancubess.joyframe.render.gpu.PackedColor
 data class PaneRect(val x: Int, val y: Int, val width: Int, val height: Int) {
     val aspect: Float get() = width.toFloat() / height.coerceAtLeast(1)
 
+    fun overlaps(other: PaneRect): Boolean =
+        x < other.x + other.width && other.x < x + width && y < other.y + other.height && other.y < y + height
+
     /** The same pane measured from the bottom-left, as OpenGL viewports are. */
     fun flippedY(surfaceHeight: Int): PaneRect = copy(y = surfaceHeight - y - height)
 }
@@ -23,7 +26,23 @@ object SplitLayout {
     const val MAX_PANES = 4
     val DefaultGutter = PackedColor(0xff0a0f1c.toInt())
 
+    /**
+     * A game's own layout, consulted first: given the pane count and the surface size and gap in pixels,
+     * the panes in frame order, or null for the standard layout. Later panes may overlap earlier ones
+     * (a rear-view mirror over a driver's view): they are drawn after them, on top.
+     */
+    var layout: ((count: Int, width: Int, height: Int, gap: Int) -> List<PaneRect>?)? = null
+
     fun panes(count: Int, width: Int, height: Int, gap: Int = 0): List<PaneRect> {
+        require(count in 1..MAX_PANES) { "Split screen supports 1 to $MAX_PANES panes, not $count" }
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        layout?.invoke(count, w, h, gap.coerceAtLeast(0))?.takeIf { it.size == count }?.let { return it }
+        return standard(count, w, h, gap)
+    }
+
+    /** The standard layout, without the game's own: for a [layout] to build on. */
+    fun standard(count: Int, width: Int, height: Int, gap: Int = 0): List<PaneRect> {
         require(count in 1..MAX_PANES) { "Split screen supports 1 to $MAX_PANES panes, not $count" }
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)

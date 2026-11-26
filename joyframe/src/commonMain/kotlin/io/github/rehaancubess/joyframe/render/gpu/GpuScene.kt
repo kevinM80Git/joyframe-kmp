@@ -43,6 +43,11 @@ data class GpuMaterial(
     val isFoam: Boolean = false,
 
     val isBubble: Boolean = false,
+    /**
+     * Whether cast shadows darken this material. Off for a car's own paint, so its door mirrors and
+     * panels do not throw speckled shadows onto the body; it still casts onto everything else.
+     */
+    val receivesShadow: Boolean = true,
     /** Glow colour comes from each vertex's colour (times [emissiveStrength]): one material, any neon. */
     val emissiveFromVertexColor: Boolean = false,
     /** Glow is also multiplied by the [albedo] texture: lit text and signs from one atlas. */
@@ -226,6 +231,29 @@ data class DirectionalLight(
     val castsShadow: Boolean = true,
 )
 
+/**
+ * A texture of baked ground light, laid flat over the scene: red is how much of the sun reaches the
+ * ground there (1 lit, 0 in shadow), green the ambient occlusion. It covers [originX]..[originX] +
+ * [sizeX] by [originZ]..[originZ] + [sizeZ]; with several [floors] (a car park's decks, [floorHeight]
+ * apart) the texture holds one band per floor, stacked from floor 0 at the top. Only upward-facing
+ * surfaces within [band] of a floor take it, so walls and car roofs are left alone.
+ */
+data class GroundShadow(
+    val texture: String,
+    val originX: Float,
+    val originZ: Float,
+    val sizeX: Float,
+    val sizeZ: Float,
+    val floors: Int = 1,
+    val floorHeight: Float = 1f,
+    val band: Float = .35f,
+    val strength: Float = 1f,
+)
+
+/** A soft shadow under a moving thing: a rounded rectangle [halfLength] by [halfWidth] at ([x], [y], [z]), turned to [heading]. */
+data class ShadowBlob(val x: Float, val y: Float, val z: Float, val heading: Float, val halfLength: Float, val halfWidth: Float,
+                      val strength: Float = .6f)
+
 data class SceneEnvironment(
     val clearColor: PackedColor = PackedColor(0xff8ed4f8.toInt()),
     val ambientColor: PackedColor = PackedColor(0xffeaf5ff.toInt()),
@@ -249,6 +277,25 @@ data class SceneEnvironment(
      * full strength at any distance (the fog still hides the unlit surfaces around it).
      */
     val emissiveFogResistance: Float = 0f,
+    /** How dark cast shadows are, 0..1: the share of the key light a shadow takes away. */
+    val shadowStrength: Float = 0.72f,
+    /**
+     * Half the width of the square around the camera's target that gets shadows, in scene units. The
+     * default suits scenes in centimetres (12.5 m either way); a scene in metres wants about 20, or
+     * every shadow-map texel covers more than a metre and shadows come out as blocks.
+     */
+    val shadowRange: Float = 1_250f,
+    /**
+     * How far apart the shadow filter's taps are, in shadow-map texels: 1 is the default; 2 to 3 blurs
+     * shadow edges into a soft penumbra instead of a stepped one.
+     */
+    val shadowSoftness: Float = 1f,
+    /** Depth offset against shadow acne (stripes and speckles of self-shadow), in the shadow map's depth units. */
+    val shadowBias: Float = 0.0010f,
+    /** Shadows and ambient occlusion baked onto the ground, for a scene whose ground and sun never move. */
+    val groundShadow: GroundShadow? = null,
+    /** Soft shadows under moving things (cars, bikes), worked out in the shader: no shadow pass needed. */
+    val blobs: List<ShadowBlob> = emptyList(),
     /** Star field brightness above the horizon, 0 to skip it (no per-pixel cost). */
     val skyStars: Float = 0f,
     /** A moon (or planet) disc in the sky: direction toward it, angular radius in radians, colour and glow; [moonGlow] 0 hides it. */

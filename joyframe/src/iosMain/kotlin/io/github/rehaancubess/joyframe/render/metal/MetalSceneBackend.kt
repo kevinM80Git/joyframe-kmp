@@ -53,6 +53,7 @@ import platform.Metal.MTLDrawableProtocol
 import platform.Metal.MTLFunctionProtocol
 import platform.Metal.MTLIndexTypeUInt32
 import platform.Metal.MTLLoadActionClear
+import platform.Metal.MTLLoadActionLoad
 import platform.Metal.MTLPixelFormatDepth32Float
 import platform.Metal.MTLPixelFormatInvalid
 import platform.Metal.MTLPixelFormatRGBA8Unorm
@@ -292,10 +293,22 @@ internal class MetalSceneBackend private constructor(
         }
         passDescriptor.colorAttachments.objectAtIndexedSubscript(0uL)?.clearColor =
             MTLClearColorMake(gutter.red.toDouble(), gutter.green.toDouble(), gutter.blue.toDouble(), 1.0)
-        val encoder = commandBuffer.renderCommandEncoderWithDescriptor(passDescriptor) ?: return
+        var encoder = commandBuffer.renderCommandEncoderWithDescriptor(passDescriptor) ?: return
         encoder.setFrontFacingWinding(MTLWindingCounterClockwise)
+        val colour = passDescriptor.colorAttachments.objectAtIndexedSubscript(0uL)
+        val colourLoad = colour?.loadAction
+        val depthLoad = passDescriptor.depthAttachment.loadAction
         for (index in 0 until count) {
             val pane = panes[index]
+            // A pane over an earlier one (a mirror) starts a fresh pass that keeps the colour drawn so
+            // far but clears the depth, so the scene under it cannot hide it.
+            if ((0 until index).any { panes[it].overlaps(pane) }) {
+                encoder.endEncoding()
+                colour?.loadAction = MTLLoadActionLoad
+                passDescriptor.depthAttachment.loadAction = MTLLoadActionClear
+                encoder = commandBuffer.renderCommandEncoderWithDescriptor(passDescriptor) ?: break
+                encoder.setFrontFacingWinding(MTLWindingCounterClockwise)
+            }
             buildFrameUniforms(frames[index], pane.aspect)
             collectDraws(frames[index], assetsFor(frames[index].assets))
             encoder.setViewport(cValue<MTLViewport> {
@@ -310,6 +323,8 @@ internal class MetalSceneBackend private constructor(
             encodeSceneContents(encoder, transparentBackground = false, shadow = shadowMapFor(index))
         }
         encoder.endEncoding()
+        colourLoad?.let { colour?.loadAction = it }
+        passDescriptor.depthAttachment.loadAction = depthLoad
         if (drawable != null) commandBuffer.presentDrawable(drawable)
         commandBuffer.commit()
     }
@@ -335,7 +350,7 @@ internal class MetalSceneBackend private constructor(
         val key = frame.lights.firstOrNull()
         val fill = frame.lights.getOrNull(1)
         val shadowCaster = frame.lights.firstOrNull { it.castsShadow }
-        buildLightMatrices(shadowCaster?.direction ?: Vec3(0f, -1f, 0f), frame.camera.target)
+        buildLightMatrices(shadowCaster?.direction ?: Vec3(0f, -1f, 0f), frame.camera.target, frame.environment.shadowRange)
 
         var cursor = 0
         Mat.multiply(projectionMatrix, viewMatrix, matrixScratch)
@@ -361,9 +376,9 @@ internal class MetalSceneBackend private constructor(
         cursor = frameUniforms.putVec4(cursor, environment.fogStart, environment.fogEnd, FOG_MAX_DENSITY, 0f)
         cursor = frameUniforms.putVec4(
             cursor,
-            1f / SHADOW_MAP_SIZE.toFloat(),
-            SHADOW_DEPTH_BIAS,
-            if (shadowCaster != null) SHADOW_STRENGTH else 0f,
+            environment.shadowSoftness.coerceIn(.5f, 4f) / SHADOW_MAP_SIZE.toFloat(),
+            environment.shadowBias.coerceIn(0f, .05f),
+            if (shadowCaster != null) environment.shadowStrength.coerceIn(0f, 1f) else 0f,
             EXPOSURE,
         )
 
@@ -435,13 +450,16 @@ internal class MetalSceneBackend private constructor(
     }
 
 
-    private fun buildLightMatrices(direction: Vec3, focus: Vec3) {
+    private fun buildLightMatrices(direction: Vec3, focus: Vec3, range: Float = SHADOW_HALF_EXTENT) {
+        // The light stands off in proportion to the shadowed area, so the depth range scales with the scene.
+        val halfExtent = range.coerceAtLeast(1f)
+        val lightDistance = SHADOW_LIGHT_DISTANCE * halfExtent / SHADOW_HALF_EXTENT
         val forward = direction.normalized()
         val up = if (abs(forward.y) > 0.985f) Vec3(0f, 0f, 1f) else Vec3.UP
-        val eye = focus - forward * SHADOW_LIGHT_DISTANCE
+        val eye = focus - forward * lightDistance
         Mat.lookAt(eye, focus, up, lightViewMatrix)
 
-        val texelWorldSize = 2f * SHADOW_HALF_EXTENT / SHADOW_MAP_SIZE.toFloat()
+        val texelWorldSize = 2f * halfExtent / SHADOW_MAP_SIZE.toFloat()
         val focusX = lightViewMatrix[0] * focus.x + lightViewMatrix[4] * focus.y +
             lightViewMatrix[8] * focus.z + lightViewMatrix[12]
         val focusY = lightViewMatrix[1] * focus.x + lightViewMatrix[5] * focus.y +
@@ -450,15 +468,15 @@ internal class MetalSceneBackend private constructor(
         val offsetY = focusY - floor(focusY / texelWorldSize + 0.5f) * texelWorldSize
 
         Mat.orthographic(
-            halfWidth = SHADOW_HALF_EXTENT,
-            halfHeight = SHADOW_HALF_EXTENT,
-            near = 1f,
-            far = SHADOW_LIGHT_DISTANCE * 2f,
+            halfWidth = halfExtent,
+            halfHeight = halfExtent,
+            near = lightDistance / 2400f,
+            far = lightDistance * 2f,
             depthRange = DepthRange.ZeroToOne,
             out = lightProjectionMatrix,
         )
-        lightProjectionMatrix[12] = -offsetX / SHADOW_HALF_EXTENT
-        lightProjectionMatrix[13] = -offsetY / SHADOW_HALF_EXTENT
+        lightProjectionMatrix[12] = -offsetX / halfExtent
+        lightProjectionMatrix[13] = -offsetY / halfExtent
     }
 
     private fun buildSkyUniforms(frame: GpuSceneFrame, aspect: Float) {
@@ -883,7 +901,7 @@ private class DrawItem {
         emissiveMask = material.emissiveMaskFromVertexAlpha
         roughness = material.roughness
         metallic = material.metallic
-        receivesShadow = if (strength > 0.001f) 0f else 1f
+        receivesShadow = if (strength > 0.001f || !material.receivesShadow) 0f else 1f
         cullMode = when (material.cullMode) {
             GpuCullMode.Back -> MTLCullModeBack
             GpuCullMode.Front -> MTLCullModeFront

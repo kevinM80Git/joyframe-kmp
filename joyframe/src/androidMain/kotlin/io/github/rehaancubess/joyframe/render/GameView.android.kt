@@ -3,9 +3,12 @@ package io.github.rehaancubess.joyframe.render
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.opengl.EGL14
+import android.opengl.EGLExt
 import android.opengl.GLSurfaceView
 import android.os.PowerManager
 import android.util.Log
+import android.view.Choreographer
 import android.view.View
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -41,7 +44,7 @@ actual fun SplitGameView(frames: List<GpuSceneFrame>, modifier: Modifier, active
     require(frames.size in 1..SplitLayout.MAX_PANES) { "SplitGameView needs 1 to ${SplitLayout.MAX_PANES} frames" }
     val context = LocalContext.current
     val density = LocalDensity.current.density
-    val renderer = remember { SceneRenderer(frames) }
+    val renderer = remember { SceneRenderer(frames, options.shadowMapSize) }
     val view = remember { SceneSurface(context, renderer, options.msaaSamples) }
     val firstFrame by rememberUpdatedState(onFirstFrame)
     DisposableEffect(renderer) {
@@ -54,6 +57,21 @@ actual fun SplitGameView(frames: List<GpuSceneFrame>, modifier: Modifier, active
         view.options = options
         // The buffer is scaled, so the gutter is too.
         renderer.publish(frames, gutter, (gapDp * density * options.renderScale).roundToInt())
+    }
+    // The display's vsync, so each published frame can be given the vsync it should be shown on.
+    DisposableEffect(renderer) {
+        val choreographer = Choreographer.getInstance()
+        var live = true
+        val tick = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!live) return
+                val hz = view.display?.refreshRate ?: 60f
+                renderer.vsync(frameTimeNanos, (1_000_000_000.0 / hz.coerceIn(24f, 240f)).toLong())
+                choreographer.postFrameCallback(this)
+            }
+        }
+        choreographer.postFrameCallback(tick)
+        onDispose { live = false; choreographer.removeFrameCallback(tick) }
     }
     DisposableEffect(view, active) {
         if (active) view.onResume() else { renderer.wake(); view.onPause() }
@@ -127,7 +145,7 @@ private class MultisampleConfigChooser(private val samples: Int) : GLSurfaceView
     private companion object { const val EGL_OPENGL_ES3_BIT = 0x40 }
 }
 
-private class SceneRenderer(initial: List<GpuSceneFrame>) : GLSurfaceView.Renderer {
+private class SceneRenderer(initial: List<GpuSceneFrame>, private val shadowMapSize: Int) : GLSurfaceView.Renderer {
     private val lock = ReentrantLock()
     private val arrived = lock.newCondition()
     private var frames = initial
@@ -144,9 +162,52 @@ private class SceneRenderer(initial: List<GpuSceneFrame>) : GLSurfaceView.Render
     @Volatile var onFirstFrame: (() -> Unit)? = null
     private var drawn = false
 
+    // ---- frame pacing
+    // A game that publishes every other vsync (30 fps on a 60 Hz TV) used to have each frame shown as
+    // soon as it was drawn: drawing time wanders across a vsync, so frames landed 33, 50, 33, 17 ms
+    // apart, which stutters even at an average of 30 fps (measured on a Fire TV Stick 4K Max). Each
+    // frame now carries the vsync it should be shown on, evenly spaced at the rate the game publishes,
+    // and EGL_ANDROID_presentation_time holds it back to that vsync if it is ready early.
+    @Volatile private var vsyncAt = 0L
+    @Volatile private var period = 16_666_667L
+    /** Vsyncs between publishes, recent first: their median is the game's cadence. */
+    private val gaps = IntArray(9) { 1 }
+    private var gapIndex = 0
+    private var lastSlot = 0L
+    private var lastTarget = 0L
+    /** When the newest published frame should be shown; 0 for as soon as it is drawn. */
+    private var target = 0L
+    private var presentation: Boolean? = null
+
+    /** The main thread's latest vsync and the display's period. */
+    fun vsync(frameTimeNanos: Long, periodNanos: Long) { vsyncAt = frameTimeNanos; period = periodNanos }
+
+    private fun schedule(now: Long): Long {
+        val p = period; val v = vsyncAt
+        if (v == 0L) return 0L
+        // The vsync this frame was published in.
+        val slot = v + Math.floorDiv(now - v, p) * p
+        if (lastSlot != 0L) {
+            gaps[gapIndex] = ((slot - lastSlot + p / 2) / p).toInt().coerceIn(1, 4)
+            gapIndex = (gapIndex + 1) % gaps.size
+        }
+        lastSlot = slot
+        val cadence = gaps.sorted()[gaps.size / 2].toLong()
+        // Evenly spaced after the last one, one vsync later than the earliest it could be shown: a TV
+        // stick's GPU needs most of a 30 fps frame, and without that vsync of headroom about one frame
+        // in nine slipped a vsync and the next caught up (33/50/17 ms). After a long stall, start the
+        // spacing again from here.
+        val lead = (cadence + if (cadence > 1) 1 else 0) * p
+        var next = if (lastTarget == 0L) slot + lead else maxOf(lastTarget + cadence * p, slot + p)
+        if (next > slot + lead + p) next = slot + lead
+        lastTarget = next
+        return next
+    }
+
     fun publish(next: List<GpuSceneFrame>, gutter: PackedColor, gapPixels: Int) = lock.withLock {
         frames = next; this.gutter = gutter; this.gapPixels = gapPixels
         published++
+        target = schedule(System.nanoTime())
         arrived.signal()
     }
 
@@ -154,23 +215,41 @@ private class SceneRenderer(initial: List<GpuSceneFrame>) : GLSurfaceView.Render
     fun wake() = lock.withLock { woken = true; arrived.signalAll() }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        backend = GlSceneBackend.create(AndroidGl(), GlslDialect.Es300)
+        backend = GlSceneBackend.create(AndroidGl(), GlslDialect.Es300)?.also { it.shadowMapSize = shadowMapSize }
+        presentation = null
     }
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) { this.width = width; this.height = height }
     override fun onDrawFrame(gl: GL10?) {
         // Wait briefly for a newer frame; while nothing moves this bounds the redraw rate instead of spinning.
+        var fresh = false
+        var showAt = 0L
         val (current, colour, gap) = lock.withLock {
             var remaining = MAX_WAIT_NANOS
             try {
                 while (published == taken && !woken && remaining > 0L) remaining = arrived.awaitNanos(remaining)
             } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
             woken = false
+            fresh = taken != published
             taken = published
+            showAt = target
             Triple(frames, gutter, gapPixels)
         }
         val backend = backend ?: return
         backend.renderPanes(current, width.coerceAtLeast(1), height.coerceAtLeast(1), colour, gap)
+        // Half a period early, so the compositor takes it on that vsync and not the one after.
+        if (fresh && showAt != 0L) present(showAt - period / 2)
         if (!drawn) onFirstFrame?.let { drawn = true; it() }
+    }
+
+    /** Asks for this frame to be shown no earlier than [atNanos] (System.nanoTime), where EGL supports it. */
+    private fun present(atNanos: Long) {
+        val display = EGL14.eglGetCurrentDisplay()
+        if (presentation == null) presentation = display != EGL14.EGL_NO_DISPLAY &&
+            EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS)?.contains("EGL_ANDROID_presentation_time") == true
+        if (presentation != true) return
+        // Never ask for a time already gone: that is "as soon as possible" anyway.
+        if (atNanos <= System.nanoTime()) return
+        EGLExt.eglPresentationTimeANDROID(display, EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW), atNanos)
     }
 
     private companion object { const val MAX_WAIT_NANOS = 50_000_000L }

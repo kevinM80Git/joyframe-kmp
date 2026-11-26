@@ -36,11 +36,15 @@ private const val FLOATS_PER_INSTANCE = 32
 private const val INSTANCE_STRIDE_BYTES = FLOATS_PER_INSTANCE * 4
 
 private const val SHADOW_MAP_SIZE = 2048
+private const val SHADOW_DEPTH_BIAS_DEFAULT = 0.0010f
+private const val SHADOW_HALF_EXTENT_DEFAULT = 1_250f
 
 private const val FRUSTUM_PLANES = 6
 
 private const val UNIT_SHADOW = 0
 private const val UNIT_ALBEDO = 1
+private const val UNIT_GROUND = 2
+private const val MAX_BLOBS = 4
 
 private const val SHADOW_HALF_EXTENT = 1_250f
 private const val SHADOW_LIGHT_DISTANCE = 2_400f
@@ -130,13 +134,19 @@ internal class GlSceneBackend private constructor(
     private var shadowFramebuffer = 0
     private var shadowTexture = 0
     private var shadowsUnavailable = false
+    /**
+     * The shadow map's width and height in texels. Set it before the first shadowed frame; a TV stick
+     * can use 1024, a quarter of the fill, with softer shadow edges.
+     */
+    var shadowMapSize = SHADOW_MAP_SIZE
+        set(value) { require(value in 256..4096) { "shadowMapSize must be 256..4096" }; field = value }
 
     private fun ensureShadowMap(): Boolean {
         if (shadowTexture != 0) return true
         if (shadowsUnavailable) return false
         val texture = gl.genTexture()
         gl.bindTexture(GlConst.TEXTURE_2D, texture)
-        gl.texImage2DDepth(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
+        gl.texImage2DDepth(shadowMapSize, shadowMapSize)
         gl.texParameteri(GlConst.TEXTURE_2D, GlConst.TEXTURE_MIN_FILTER, GlConst.LINEAR)
         gl.texParameteri(GlConst.TEXTURE_2D, GlConst.TEXTURE_MAG_FILTER, GlConst.LINEAR)
         gl.texParameteri(GlConst.TEXTURE_2D, GlConst.TEXTURE_WRAP_S, GlConst.CLAMP_TO_EDGE)
@@ -404,7 +414,7 @@ internal class GlSceneBackend private constructor(
         val key = source.lights.firstOrNull()
         val fill = source.lights.getOrNull(1)
         val shadowCaster = source.lights.firstOrNull { it.castsShadow }
-        buildLightMatrices(shadowCaster?.direction ?: Vec3(0f, -1f, 0f), camera.target)
+        buildLightMatrices(shadowCaster?.direction ?: Vec3(0f, -1f, 0f), camera.target, source.environment.shadowRange)
         Mat.multiply(lightProjectionMatrix, lightViewMatrix, lightViewProjectionMatrix)
 
         frame.cameraPosition = camera.eye
@@ -419,7 +429,10 @@ internal class GlSceneBackend private constructor(
         frame.saturation = environment.saturation
         frame.contrast = environment.contrast
         frame.emissiveFogResistance = environment.emissiveFogResistance
-        frame.shadowStrength = if (shadowCaster != null && ensureShadowMap()) SHADOW_STRENGTH else 0f
+        frame.shadowStrength = if (shadowCaster != null && ensureShadowMap()) environment.shadowStrength.coerceIn(0f, 1f) else 0f
+        frame.shadowSoftness = environment.shadowSoftness.coerceIn(.5f, 4f)
+        frame.shadowHalfExtent = environment.shadowRange.coerceAtLeast(1f)
+        frame.shadowBias = environment.shadowBias.coerceIn(0f, .05f)
 
         val forward = (camera.target - camera.eye).normalized()
         var right = forward.cross(camera.up)
@@ -433,13 +446,16 @@ internal class GlSceneBackend private constructor(
     }
 
 
-    private fun buildLightMatrices(direction: Vec3, focus: Vec3) {
+    private fun buildLightMatrices(direction: Vec3, focus: Vec3, range: Float = SHADOW_HALF_EXTENT) {
+        // The light stands off in proportion to the shadowed area, so the depth range scales with the scene.
+        val halfExtent = range.coerceAtLeast(1f)
+        val lightDistance = SHADOW_LIGHT_DISTANCE * halfExtent / SHADOW_HALF_EXTENT
         val forward = direction.normalized()
         val up = if (abs(forward.y) > 0.985f) Vec3(0f, 0f, 1f) else Vec3.UP
-        val eye = focus - forward * SHADOW_LIGHT_DISTANCE
+        val eye = focus - forward * lightDistance
         Mat.lookAt(eye, focus, up, lightViewMatrix)
 
-        val texelWorldSize = 2f * SHADOW_HALF_EXTENT / SHADOW_MAP_SIZE.toFloat()
+        val texelWorldSize = 2f * halfExtent / shadowMapSize.toFloat()
         val focusX = lightViewMatrix[0] * focus.x + lightViewMatrix[4] * focus.y +
             lightViewMatrix[8] * focus.z + lightViewMatrix[12]
         val focusY = lightViewMatrix[1] * focus.x + lightViewMatrix[5] * focus.y +
@@ -448,15 +464,15 @@ internal class GlSceneBackend private constructor(
         val offsetY = focusY - floor(focusY / texelWorldSize + 0.5f) * texelWorldSize
 
         Mat.orthographic(
-            halfWidth = SHADOW_HALF_EXTENT,
-            halfHeight = SHADOW_HALF_EXTENT,
-            near = 1f,
-            far = SHADOW_LIGHT_DISTANCE * 2f,
+            halfWidth = halfExtent,
+            halfHeight = halfExtent,
+            near = lightDistance / 2400f,
+            far = lightDistance * 2f,
             depthRange = DepthRange.NegativeOneToOne,
             out = lightProjectionMatrix,
         )
-        lightProjectionMatrix[12] = -offsetX / SHADOW_HALF_EXTENT
-        lightProjectionMatrix[13] = -offsetY / SHADOW_HALF_EXTENT
+        lightProjectionMatrix[12] = -offsetX / halfExtent
+        lightProjectionMatrix[13] = -offsetY / halfExtent
     }
 
 
@@ -610,7 +626,7 @@ internal class GlSceneBackend private constructor(
         if (frame.shadowStrength <= 0.001f) return
 
         gl.bindFramebuffer(shadowFramebuffer)
-        gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
+        gl.viewport(0, 0, shadowMapSize, shadowMapSize)
         gl.enable(GlConst.DEPTH_TEST)
         gl.depthFunc(GlConst.LESS)
         gl.depthMask(true)
@@ -737,7 +753,9 @@ internal class GlSceneBackend private constructor(
         gl.uniform4(p.fogColor, frame.fogRed, frame.fogGreen, frame.fogBlue, 1f)
         val fogScale = if (p.lite) 1f / 1024f else 1f
         gl.uniform4(p.fogParams, frame.fogStart * fogScale, frame.fogEnd * fogScale, FOG_MAX_DENSITY, 0f)
-        gl.uniform4(p.shadowParams, 1f / SHADOW_MAP_SIZE.toFloat(), SHADOW_DEPTH_BIAS, frame.shadowStrength, EXPOSURE)
+        gl.uniform4(p.shadowParams, frame.shadowSoftness / shadowMapSize.toFloat(), frame.shadowBias, frame.shadowStrength, EXPOSURE)
+        // About one and a half shadow-map texels, in world units.
+        if (p.shadowNormalOffset >= 0) gl.uniform1f(p.shadowNormalOffset, 1.5f * 2f * frame.shadowHalfExtent / shadowMapSize.toFloat())
         gl.uniform4(p.grade, frame.saturation, frame.contrast, frame.emissiveFogResistance, 0f)
         if (p.shadowMap >= 0) {
             gl.activeTexture(GlConst.TEXTURE0 + UNIT_SHADOW)
@@ -747,11 +765,39 @@ internal class GlSceneBackend private constructor(
             boundAlbedo = -1
         }
         gl.uniform1i(p.albedo, UNIT_ALBEDO)
+        groundUniforms(p, source)
         if (!p.lite) {
             gl.uniform1f(p.time, frame.timeSeconds)
             uploadWaterUniforms(source.water, frame.timeSeconds)
             uploadVortexUniforms(source.vortex, source.vortexSurge)
         }
+    }
+
+    /** The scene's baked ground light (on its own texture unit) and its blob shadows. */
+    private fun groundUniforms(p: SceneProgram, source: GpuSceneFrame) {
+        val environment = source.environment
+        val ground = environment.groundShadow
+        val texture = ground?.let { assets?.textures?.get(it.texture) } ?: 0
+        // Always on its own unit: left at 0 it would share the shadow map's unit, and a sampler2D and a
+        // sampler2DShadow on one unit make desktop GL drop every draw (a blank picture).
+        if (p.groundMap >= 0) gl.uniform1i(p.groundMap, UNIT_GROUND)
+        if (ground != null && texture != 0 && p.groundMap >= 0) {
+            gl.activeTexture(GlConst.TEXTURE0 + UNIT_GROUND)
+            gl.bindTexture(GlConst.TEXTURE_2D, texture)
+            gl.uniform1i(p.groundMap, UNIT_GROUND)
+            gl.activeTexture(GlConst.TEXTURE0 + UNIT_ALBEDO)
+            boundAlbedo = -1
+            gl.uniform4(p.groundRect, ground.originX, ground.originZ, 1f / ground.sizeX, 1f / ground.sizeZ)
+            gl.uniform4(p.groundFloors, ground.floorHeight, ground.floors.toFloat(), ground.band, ground.strength)
+        } else if (p.groundFloors >= 0) gl.uniform4(p.groundFloors, 1f, 1f, 0f, 0f)
+        val blobs = environment.blobs
+        val n = minOf(blobs.size, MAX_BLOBS)
+        for (i in 0 until n) {
+            val b = blobs[i]
+            gl.uniform4(p.blobA[i], b.x, b.z, kotlin.math.cos(b.heading), kotlin.math.sin(b.heading))
+            gl.uniform4(p.blobB[i], b.halfLength, b.halfWidth, b.y, b.strength)
+        }
+        if (p.blobCount >= 0) gl.uniform1i(p.blobCount, n)
     }
 
     private fun uploadWaterUniforms(water: WaterConfig, timeSeconds: Float) {
@@ -1004,6 +1050,13 @@ internal class GlSceneBackend private constructor(
         val fogColor = gl.uniformLocation(program, "uFogColor")
         val fogParams = gl.uniformLocation(program, "uFogParams")
         val shadowParams = gl.uniformLocation(program, "uShadowParams")
+        val shadowNormalOffset = gl.uniformLocation(program, "uShadowNormalOffset")
+        val groundMap = gl.uniformLocation(program, "uGroundMap")
+        val groundRect = gl.uniformLocation(program, "uGroundRect")
+        val groundFloors = gl.uniformLocation(program, "uGroundFloors")
+        val blobA = IntArray(MAX_BLOBS) { gl.uniformLocation(program, "uBlobA[$it]") }
+        val blobB = IntArray(MAX_BLOBS) { gl.uniformLocation(program, "uBlobB[$it]") }
+        val blobCount = gl.uniformLocation(program, "uBlobCount")
         val baseColor = gl.uniformLocation(program, "uBaseColor")
         val emissive = gl.uniformLocation(program, "uEmissive")
         val materialParams = gl.uniformLocation(program, "uMaterialParams")
@@ -1139,6 +1192,9 @@ private class FrameState {
     var contrast = 0.20f
     var emissiveFogResistance = 0f
     var shadowStrength = 0f
+    var shadowSoftness = 1f
+    var shadowHalfExtent = SHADOW_HALF_EXTENT_DEFAULT
+    var shadowBias = SHADOW_DEPTH_BIAS_DEFAULT
     var skyForward = Vec3(0f, 0f, -1f)
     var skyRight = Vec3(1f, 0f, 0f)
     var skyUp = Vec3.UP
@@ -1251,7 +1307,7 @@ private class DrawItem {
 
         roughness = material.roughness
         metallic = material.metallic
-        receivesShadow = if (strength > 0.001f) 0f else 1f
+        receivesShadow = if (strength > 0.001f || !material.receivesShadow) 0f else 1f
         cullMode = material.cullMode
         blendMode = if (combined < 0.995f) {
             if (material.blendMode == GpuBlendMode.Additive) GpuBlendMode.Additive else GpuBlendMode.Alpha

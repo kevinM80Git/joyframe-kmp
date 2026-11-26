@@ -20,6 +20,8 @@ import kotlin.math.sqrt
  *   its thermal envelope and landing a late frame on every fallback.
  * - [msaaSamples] (Android): antialiasing samples per pixel, 4 by default; 1 turns it off for a GPU
  *   that cannot afford it. Read once, when the view is created.
+ * - [shadowMapSize] (Android): the shadow map's size in texels, 2048 by default. 1024 is a quarter of
+ *   the fill for a TV stick, with slightly softer shadow edges. Read once, when the view is created.
  *
  * Use [Full] to render every native pixel at the panel's own refresh rate.
  */
@@ -30,11 +32,13 @@ data class GameViewOptions(
     val holdSixtyHz: Boolean = true,
     val sustainedPerformance: Boolean = true,
     val msaaSamples: Int = 4,
+    val shadowMapSize: Int = 2048,
 ) {
     init {
         require(renderScale.isFinite() && renderScale in .25f..1f) { "renderScale must be in 0.25..1" }
         require(maxLongEdgePixels > 0 && maxPixels > 0)
         require(msaaSamples >= 1) { "msaaSamples must be at least 1" }
+        require(shadowMapSize in 256..4096) { "shadowMapSize must be 256..4096" }
     }
 
     /** The buffer size to render for a view of [width] x [height] native pixels. */

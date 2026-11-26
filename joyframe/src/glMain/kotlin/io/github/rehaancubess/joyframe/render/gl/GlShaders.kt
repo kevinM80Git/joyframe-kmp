@@ -28,7 +28,7 @@ internal object GlShaders {
         dialect.header + (if (shadows) "#define LITE_SHADOW 1\n" else "") + SCENE_LITE_VERTEX
     fun sceneLiteFragment(dialect: GlslDialect, shadows: Boolean) =
         (if (dialect == GlslDialect.Es300) "#version 300 es\nprecision mediump float;\nprecision highp sampler2DShadow;\n"
-        else dialect.fragmentHeader) + (if (shadows) "#define LITE_SHADOW 1\n" else "") + SCENE_LITE_FRAGMENT
+        else dialect.fragmentHeader + "#define SHADOW_TAPS_9 1\n") + (if (shadows) "#define LITE_SHADOW 1\n" else "") + SCENE_LITE_FRAGMENT
 
     fun shadowVertex(dialect: GlslDialect) = dialect.header + SHADOW_VERTEX
     fun shadowFragment(dialect: GlslDialect) = dialect.fragmentHeader + SHADOW_FRAGMENT
@@ -77,6 +77,7 @@ in vec4 aNormalMatrix2;
 in vec4 aTint;
 
 uniform mat4 uViewProjection;
+uniform float uShadowNormalOffset;
 uniform mat4 uLightViewProjection;
 
 uniform float uTime;
@@ -144,7 +145,9 @@ void main() {
 
     vWorldPosition = world.xyz;
     vWorldNormal = normal;
-    vLightClip = uLightViewProjection * world;
+    // Normal offset: look up the shadow a little off the surface, along its normal, so a surface
+    // never shadows itself in stripes (the acne that read as pixelation) while contact shadows stay put.
+    vLightClip = uLightViewProjection * vec4(world.xyz + normalize(normal) * uShadowNormalOffset, 1.0);
     gl_Position = uViewProjection * world;
 }
 """
@@ -278,18 +281,58 @@ float vortexBand(float angle, float winding, float spinRate, float time, float a
     return sin(angle * arms + winding * tightness + time * speed * spinRate);
 }
 
+
+// ---- baked ground light and soft blob shadows (a scene's GroundShadow and ShadowBlobs)
+uniform sampler2D uGroundMap;
+uniform highp vec4 uGroundRect;    // x, y = origin x, z; z, w = 1 / size x, 1 / size z
+uniform highp vec4 uGroundFloors;  // x = floor height, y = floors, z = band, w = strength (0 = none)
+uniform highp vec4 uBlobA[4];      // x, z, cos(heading), sin(heading)
+uniform highp vec4 uBlobB[4];      // half length, half width, y, strength
+uniform int uBlobCount;
+
+/** (sun visibility, ambient occlusion) at world point [p] with normal [n]. */
+vec2 groundShade(highp vec3 p, vec3 n) {
+    vec2 r = vec2(1.0);
+    if (n.y < 0.6) return r;
+    if (uGroundFloors.w > 0.0) {
+        highp float f = clamp(floor(p.y / uGroundFloors.x + 0.5), 0.0, uGroundFloors.y - 1.0);
+        if (abs(p.y - f * uGroundFloors.x) < uGroundFloors.z) {
+            highp vec2 uv = vec2((p.x - uGroundRect.x) * uGroundRect.z, ((p.z - uGroundRect.y) * uGroundRect.w + f) / uGroundFloors.y);
+            if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0)
+                r = mix(vec2(1.0), texture(uGroundMap, uv).rg, uGroundFloors.w);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (i >= uBlobCount) break;
+        // Relative to the blob in full precision, then the rest at the fragment's own (cheap) precision.
+        vec2 d = vec2(p.xz - uBlobA[i].xy);
+        vec4 b = uBlobB[i];
+        float reach = b.x + 0.8;
+        if (abs(d.x) > reach || abs(d.y) > reach || abs(float(p.y - uBlobB[i].z)) > 0.4) continue;
+        vec2 cs = vec2(uBlobA[i].zw);
+        // Into the blob's own frame: along its heading (cos, -sin) and across it.
+        vec2 q = abs(vec2(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x)) - b.xy + 0.35;
+        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.35;
+        float shade = 1.0 - b.w * (1.0 - smoothstep(-0.35, 0.45, dist));
+        r.x *= shade;
+        r.y *= mix(1.0, shade, 0.6);
+    }
+    return r;
+}
+
 float sampleShadow(vec4 lightClip, float texel, float bias) {
     vec3 projected = lightClip.xyz / max(lightClip.w, 1e-4);
     vec3 uvz = projected * 0.5 + 0.5;
     if (uvz.x < 0.0 || uvz.x > 1.0 || uvz.y < 0.0 || uvz.y > 1.0 || uvz.z > 1.0) return 1.0;
 
     float reference = uvz.z - bias;
-    vec2 tap = vec2(texel * 0.75);
-    float sum = texture(uShadowMap, vec3(uvz.xy + vec2(-tap.x, -tap.y), reference));
-    sum += texture(uShadowMap, vec3(uvz.xy + vec2(tap.x, -tap.y), reference));
-    sum += texture(uShadowMap, vec3(uvz.xy + vec2(-tap.x, tap.y), reference));
-    sum += texture(uShadowMap, vec3(uvz.xy + vec2(tap.x, tap.y), reference));
-    return sum * 0.25;
+    // A 3x3 grid of hardware-filtered taps one [texel] apart: each tap already blends four texels, so
+    // the grid covers 4x4 with no gaps and edges fade evenly instead of in steps.
+    float sum = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            sum += texture(uShadowMap, vec3(uvz.xy + vec2(float(x), float(y)) * texel, reference));
+    return sum * (1.0 / 9.0);
 }
 
 void main() {
@@ -373,6 +416,8 @@ void main() {
         float lit = sampleShadow(vLightClip, uShadowParams.x, uShadowParams.y);
         shadow = mix(1.0, lit, uShadowParams.z);
     }
+    vec2 ground = uMaterialParams.z > 0.5 ? groundShade(vWorldPosition, normal) : vec2(1.0);
+    shadow *= ground.x;
 
     float roughness = clamp(uMaterialParams.x, 0.05, 1.0);
     float metallic = saturate(uMaterialParams.y);
@@ -382,9 +427,9 @@ void main() {
     float specular = highlight * (1.0 - roughness) * (1.0 - uWaterShade);
     vec3 specularTint = mix(vec3(1.0), albedo, metallic);
 
-    vec3 color = albedo * uAmbientColor.rgb;
+    vec3 color = albedo * uAmbientColor.rgb * ground.y;
     color += albedo * uLightColor.rgb * key * shadow;
-    color += albedo * uFillColor.rgb * fill;
+    color += albedo * uFillColor.rgb * fill * ground.y;
     color += specularTint * uLightColor.rgb * specular * shadow * mix(0.35, 0.9, metallic);
     color = 1.0 - exp(-color * uShadowParams.w);
     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));
@@ -493,11 +538,13 @@ uniform mat4 uViewProjection;
 uniform vec4 uCameraPosition;
 #ifdef LITE_SHADOW
 uniform mat4 uLightViewProjection;
+uniform float uShadowNormalOffset;
 out vec4 vLightClip;
 #endif
 
 // The camera vector scaled by 1/1024 so its squared length fits in half precision downstream.
 out vec3 vToEye;
+out highp vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec2 vTexCoord;
 out vec4 vColor;
@@ -508,11 +555,12 @@ void main() {
     vec4 world = model * vec4(aPosition, 1.0);
     vWorldNormal = mat3(aNormalMatrix0.xyz, aNormalMatrix1.xyz, aNormalMatrix2.xyz) * aNormal;
     vToEye = (uCameraPosition.xyz - world.xyz) * (1.0 / 1024.0);
+    vWorldPos = world.xyz;
     vTexCoord = aTexCoord;
     vColor = aVertexColor;
     vTint = aTint;
 #ifdef LITE_SHADOW
-    vLightClip = uLightViewProjection * world;
+    vLightClip = uLightViewProjection * vec4(world.xyz + normalize(vWorldNormal) * uShadowNormalOffset, 1.0);
 #endif
     gl_Position = uViewProjection * world;
 }
@@ -520,6 +568,7 @@ void main() {
 
     private const val SCENE_LITE_FRAGMENT = """
 in vec3 vToEye;
+in highp vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec2 vTexCoord;
 in vec4 vColor;
@@ -549,18 +598,74 @@ out vec4 fragColor;
 float saturate(float value) { return clamp(value, 0.0, 1.0); }
 vec3 saturate3(vec3 value) { return clamp(value, 0.0, 1.0); }
 
+
+// ---- baked ground light and soft blob shadows (a scene's GroundShadow and ShadowBlobs)
+uniform sampler2D uGroundMap;
+uniform highp vec4 uGroundRect;    // x, y = origin x, z; z, w = 1 / size x, 1 / size z
+uniform highp vec4 uGroundFloors;  // x = floor height, y = floors, z = band, w = strength (0 = none)
+uniform highp vec4 uBlobA[4];      // x, z, cos(heading), sin(heading)
+uniform highp vec4 uBlobB[4];      // half length, half width, y, strength
+uniform int uBlobCount;
+
+/** (sun visibility, ambient occlusion) at world point [p] with normal [n]. */
+vec2 groundShade(highp vec3 p, vec3 n) {
+    vec2 r = vec2(1.0);
+    if (n.y < 0.6) return r;
+    if (uGroundFloors.w > 0.0) {
+        highp float f = clamp(floor(p.y / uGroundFloors.x + 0.5), 0.0, uGroundFloors.y - 1.0);
+        if (abs(p.y - f * uGroundFloors.x) < uGroundFloors.z) {
+            highp vec2 uv = vec2((p.x - uGroundRect.x) * uGroundRect.z, ((p.z - uGroundRect.y) * uGroundRect.w + f) / uGroundFloors.y);
+            if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0)
+                r = mix(vec2(1.0), texture(uGroundMap, uv).rg, uGroundFloors.w);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        if (i >= uBlobCount) break;
+        // Relative to the blob in full precision, then the rest at the fragment's own (cheap) precision.
+        vec2 d = vec2(p.xz - uBlobA[i].xy);
+        vec4 b = uBlobB[i];
+        float reach = b.x + 0.8;
+        if (abs(d.x) > reach || abs(d.y) > reach || abs(float(p.y - uBlobB[i].z)) > 0.4) continue;
+        vec2 cs = vec2(uBlobA[i].zw);
+        // Into the blob's own frame: along its heading (cos, -sin) and across it.
+        vec2 q = abs(vec2(d.x * cs.x - d.y * cs.y, d.x * cs.y + d.y * cs.x)) - b.xy + 0.35;
+        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.35;
+        float shade = 1.0 - b.w * (1.0 - smoothstep(-0.35, 0.45, dist));
+        r.x *= shade;
+        r.y *= mix(1.0, shade, 0.6);
+    }
+    return r;
+}
+
 #ifdef LITE_SHADOW
 float sampleShadow(highp vec4 lightClip, float texel, float bias) {
     highp vec3 projected = lightClip.xyz / max(lightClip.w, 1e-4);
     highp vec3 uvz = projected * 0.5 + 0.5;
     if (uvz.x < 0.0 || uvz.x > 1.0 || uvz.y < 0.0 || uvz.y > 1.0 || uvz.z > 1.0) return 1.0;
     highp float reference = uvz.z - bias;
-    highp vec2 tap = vec2(texel * 0.75);
+#ifdef SHADOW_TAPS_9
+    // Desktop: a 4x4 grid of hardware-filtered taps one [texel] apart, weighted to a smooth falloff:
+    // a wide, even penumbra with no stair steps.
+    float sum = 0.0;
+    float weight = 0.0;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) {
+            vec2 o = vec2(float(x) - 1.5, float(y) - 1.5);
+            float w = 1.0 - dot(o, o) * 0.09;
+            sum += w * texture(uShadowMap, vec3(uvz.xy + o * texel, reference));
+            weight += w;
+        }
+    return sum / weight;
+#else
+    // Phones and TV sticks: four hardware-filtered taps half a [texel] out, which cover 3x3 texels with
+    // no gaps (nine taps cost a Fire TV Stick a quarter of its frame rate).
+    highp vec2 tap = vec2(texel * 0.5);
     float sum = texture(uShadowMap, vec3(uvz.xy + vec2(-tap.x, -tap.y), reference));
     sum += texture(uShadowMap, vec3(uvz.xy + vec2(tap.x, -tap.y), reference));
     sum += texture(uShadowMap, vec3(uvz.xy + vec2(-tap.x, tap.y), reference));
     sum += texture(uShadowMap, vec3(uvz.xy + vec2(tap.x, tap.y), reference));
     return sum * 0.25;
+#endif
 }
 #endif
 
@@ -583,10 +688,12 @@ void main() {
         shadow = mix(1.0, sampleShadow(vLightClip, uShadowParams.x, uShadowParams.y), uShadowParams.z);
     }
 #endif
+    vec2 ground = uMaterialParams.z > 0.5 ? groundShade(vWorldPos, normal) : vec2(1.0);
+    shadow *= ground.x;
 
     float roughness = clamp(uMaterialParams.x, 0.05, 1.0);
     float metallic = saturate(uMaterialParams.y);
-    vec3 color = albedo * (uAmbientColor.rgb + uLightColor.rgb * (key * shadow) + uFillColor.rgb * fill);
+    vec3 color = albedo * (uAmbientColor.rgb * ground.y + uLightColor.rgb * (key * shadow) + uFillColor.rgb * (fill * ground.y));
     // Specular only where the material has any (rough surfaces skip the power entirely).
     if (roughness < 0.98) {
         vec3 halfway = normalize(toLight + toView);
